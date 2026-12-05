@@ -737,6 +737,7 @@ def rispondi(modello, messaggi, strumenti, emit, chat=True):
 # ---------- Lettura delle pagine web ----------
 FETCH = threading.local()   # nel thread che scarica una pagina la protezione di rete è attiva
 CACHE_PAGINE = {}           # indirizzo -> (istante, testo, titolo, indirizzo finale)
+BLOCCO_CACHE = threading.Lock()  # le pagine dei risultati si leggono in parallelo
 CACHE_SECONDI = 600
 MAX_BYTE_PAGINA = 1_500_000
 MAX_BYTE_PDF = 15_000_000   # PDF più grandi non si aprono
@@ -943,6 +944,7 @@ def _scarica_pagina(url):
     url = str(url).strip()
     if not re.match(r"^[a-z][a-z0-9+.-]*:", url, re.IGNORECASE) and re.match(r"^[\w-]+(\.[\w-]+)+(:\d+)?([/?#]|$)", url):
         url = "https://" + url  # "esempio.it/pagina" senza https://
+    richiesto = url  # la cache usa l'indirizzo chiesto, anche se il sito reindirizza
     cache = CACHE_PAGINE.get(url)
     if cache and time.time() - cache[0] < CACHE_SECONDI:
         return cache[1], cache[2], cache[3], True
@@ -1022,9 +1024,10 @@ def _scarica_pagina(url):
         if not testo:
             raise ValueError("la pagina non contiene testo leggibile (forse si carica con JavaScript)")
         titolo = titolo or nome_sito(url)
-    if len(CACHE_PAGINE) >= 50:
-        CACHE_PAGINE.pop(min(CACHE_PAGINE, key=lambda k: CACHE_PAGINE[k][0]))
-    CACHE_PAGINE[url] = (time.time(), testo, titolo, url)
+    with BLOCCO_CACHE:
+        if len(CACHE_PAGINE) >= 50:
+            CACHE_PAGINE.pop(min(CACHE_PAGINE, key=lambda k: CACHE_PAGINE[k][0]))
+        CACHE_PAGINE[richiesto] = (time.time(), testo, titolo, url)
     return testo, titolo, url, False
 
 
@@ -2436,10 +2439,10 @@ def leggi_word(p, da=1):
                    "\n".join(f"   r{i}: {c}" for i, c in enumerate(celle, 1))
         else:
             continue
-        if lunghezza + len(riga) > MAX_CARATTERI:
+        if ultimo >= da and lunghezza + len(riga) > MAX_CARATTERI:  # almeno un paragrafo per volta: così si va avanti
             troncato = True
             break
-        righe.append(riga)
+        righe.append(riga[:MAX_CARATTERI])  # una tabella enorme si mostra tagliata
         lunghezza += len(riga) + 1
         if tag == "p":
             ultimo = n
@@ -2981,6 +2984,7 @@ def turno(modello, messaggi, emit):
                 msg_strumento["pagina"] = CTX.pagina
                 CTX.pagina = None
             messaggi.append(msg_strumento)
+    emit({"t": "info", "v": "Ho usato troppi strumenti di fila e mi sono fermato: scrivi \"continua\" se vuoi che vada avanti."})
 
 
 # ---------- Server web ----------
@@ -6055,6 +6059,8 @@ class Gestore(BaseHTTPRequestHandler):
             return self._rispondi(403, "Non consentito", "text/plain")
         try:
             lunghezza = int(self.headers.get("Content-Length") or 0)
+            if lunghezza < 0:
+                raise ValueError("Content-Length negativo")
             if lunghezza > (2_000 if percorso == "/api/accedi" else 60_000_000):
                 return self._rispondi(413, "Richiesta troppo grande", "text/plain")
             dati = json.loads(self.rfile.read(lunghezza) or b"{}")
